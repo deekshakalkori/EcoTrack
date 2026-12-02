@@ -3,7 +3,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 
-from flask import Flask, jsonify, request, g
+from flask import Flask, jsonify, request, g, send_from_directory
 from flask_cors import CORS
 from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -43,6 +43,19 @@ def login_required(view):
         except BadSignature:
             return jsonify({"error": "Invalid session. Please log in again."}), 401
 
+        # A valid token for an account that no longer exists (for example after
+        # the database was reset) must not be accepted.
+        connection = get_connection()
+        try:
+            exists = connection.execute(
+                "SELECT 1 FROM users WHERE id = ?", (payload["uid"],)
+            ).fetchone()
+        finally:
+            connection.close()
+
+        if exists is None:
+            return jsonify({"error": "Account not found. Please log in again."}), 401
+
         g.user_id = payload["uid"]
         return view(*args, **kwargs)
 
@@ -51,27 +64,41 @@ def login_required(view):
 
 # ================= POINTS AND CO2 =================
 
-ACTIVITY_POINTS = {
-    "Recycling": 10,
-    "Walking": 8,
-    "Public Transport": 10,
-    "Plastic Reduction": 10,
-    "Food Waste Reduction": 7,
-    "Sustainable": 10,
-}
-
-CO2_SAVINGS = {
-    "Walking": 0.15,
-    "Public Transport": 0.10,
-    "Recycling": 0.05,
-    "Plastic Reduction": 0.03,
-    "Food Waste Reduction": 0.20,
-    "Sustainable": 0.05,
+# type: (unit, points per unit, kg CO2 per unit, max amount per entry)
+ACTIVITY_TYPES = {
+    "Recycling": ("kg", 3, 0.5, 20),
+    "Walking": ("km", 2, 0.17, 15),
+    "Cycling": ("km", 2.5, 0.17, 30),
+    "Public Transport": ("km", 1.5, 0.08, 60),
+    "Tree Planting": ("trees", 25, 1.0, 5),
+    "Composting": ("kg", 2, 0.25, 10),
+    "Saving Energy": ("hours", 1, 0.05, 24),
+    "Saving Water": ("litres", 0.05, 0.0003, 500),
+    "Reusable Bag or Bottle": ("uses", 3, 0.03, 10),
+    "Other": ("times", 5, 0.05, 5),
 }
 
 
-def calculate_co2_savings(activity_type):
-    return CO2_SAVINGS.get(activity_type, 0.0)
+def score_activity(activity_type, quantity):
+    _, points_per_unit, co2_per_unit, _ = ACTIVITY_TYPES[activity_type]
+    return max(1, round(quantity * points_per_unit)), round(quantity * co2_per_unit, 3)
+
+
+def parse_quantity(value, activity_type):
+    """Returns (quantity, error). A missing quantity counts as 1."""
+    if value in (None, ""):
+        return 1.0, None
+    if isinstance(value, bool):
+        return None, "Invalid amount."
+    try:
+        quantity = float(value)
+    except (TypeError, ValueError):
+        return None, "Amount must be a number."
+    unit, _, _, maximum = ACTIVITY_TYPES[activity_type]
+    if not (0 < quantity <= maximum):
+        return None, f"Enter an amount above 0 and up to {maximum} {unit}."
+    return quantity, None
+
 
 
 def calculate_eco_score(total_points):
@@ -120,12 +147,20 @@ def generate_recommendations(activity_types):
     recommendations = []
 
     options = [
+        ("Cycling", "Hop on a Bike",
+         "Cycle instead of driving for short trips.", "Transport"),
+        ("Tree Planting", "Plant Something Green",
+         "Plant a sapling or start a small herb pot at home.", "Nature"),
+        ("Composting", "Start Composting",
+         "Turn kitchen scraps into compost instead of throwing them out.", "Food Waste"),
+        ("Saving Energy", "Switch Off Unused Power",
+         "Turn off lights and fans when you leave a room.", "Energy"),
+        ("Saving Water", "Save Water Today",
+         "Turn off the tap while brushing and fix any leaks.", "Water"),
+        ("Reusable Bag or Bottle", "Carry Reusables",
+         "Keep a reusable bottle and bag with you.", "Plastic"),
         ("Walking", "Choose Green Transport",
          "Try walking for short trips instead of using a vehicle.", "Transport"),
-        ("Plastic Reduction", "Reduce Single-Use Plastic",
-         "Carry a reusable water bottle and shopping bag.", "Plastic"),
-        ("Food Waste Reduction", "Prevent Food Waste",
-         "Plan your meals and store leftover food properly.", "Food Waste"),
         ("Recycling", "Recycle More",
          "Separate recyclable paper, plastic, and other materials.", "Recycling"),
         ("Public Transport", "Try Public Transport",
@@ -147,7 +182,7 @@ def generate_recommendations(activity_types):
             "category": "Achievement",
         })
 
-    return recommendations
+    return recommendations[:4]
 
 
 # ================= INITIALIZE DATABASE =================
@@ -159,11 +194,8 @@ init_db()
 
 @app.route("/")
 def home():
-    return jsonify({
-        "project": "EcoTrack",
-        "message": "EcoTrack backend is running successfully!",
-        "status": "success",
-    })
+    folder = os.path.dirname(os.path.abspath(__file__))
+    return send_from_directory(folder, "index.html")
 
 
 @app.route("/api/health", methods=["GET"])
@@ -329,6 +361,38 @@ def update_me():
 
 # ================= ACTIVITIES =================
 
+@app.route("/api/activity-types", methods=["GET"])
+def activity_types():
+    return jsonify({"types": [
+        {"name": name, "unit": unit, "points_per_unit": points, "max": maximum}
+        for name, (unit, points, _, maximum) in ACTIVITY_TYPES.items()
+    ]})
+
+
+def award_challenges(connection, user_id):
+    """Complete every challenge the user has now reached. Returns the new ones."""
+    rows = connection.execute(
+        """
+        SELECT c.id, c.title, c.reward_points FROM challenges c
+        WHERE NOT EXISTS (SELECT 1 FROM user_challenges uc
+                          WHERE uc.challenge_id = c.id AND uc.user_id = ?)
+          AND (SELECT COUNT(*) FROM activities a
+               WHERE a.user_id = ?
+                 AND (c.activity_type IS NULL OR a.activity_type = c.activity_type)
+              ) >= c.target_count
+        """,
+        (user_id, user_id)
+    ).fetchall()
+
+    for row in rows:
+        connection.execute(
+            "INSERT OR IGNORE INTO user_challenges (user_id, challenge_id) VALUES (?, ?)",
+            (user_id, row["id"])
+        )
+    connection.commit()
+    return [{"title": r["title"], "points": r["reward_points"]} for r in rows]
+
+
 @app.route("/api/activities", methods=["POST"])
 @login_required
 def add_activity():
@@ -337,22 +401,24 @@ def add_activity():
     activity_type = data.get("activity_type", "")
     description = data.get("description", "")
 
-    if not isinstance(activity_type, str):
-        return jsonify({"error": "Invalid activity type."}), 400
-
-    if not isinstance(description, str):
-        return jsonify({"error": "Invalid description."}), 400
+    if not isinstance(activity_type, str) or not isinstance(description, str):
+        return jsonify({"error": "Invalid input."}), 400
 
     activity_type = activity_type.strip()
     description = description.strip()
 
-    if activity_type not in ACTIVITY_POINTS:
+    if activity_type not in ACTIVITY_TYPES:
         return jsonify({"error": "Please select a valid activity type."}), 400
 
-    if not description:
-        return jsonify({"error": "Description is required."}), 400
+    quantity, error = parse_quantity(data.get("quantity"), activity_type)
+    if error:
+        return jsonify({"error": error}), 400
 
-    points = ACTIVITY_POINTS[activity_type]
+    unit = ACTIVITY_TYPES[activity_type][0]
+    if not description:
+        description = f"{quantity:g} {unit}"
+
+    points, co2 = score_activity(activity_type, quantity)
     day_start, day_end = local_day_bounds(parse_tz(data.get("tz")))
     connection = get_connection()
 
@@ -375,10 +441,11 @@ def add_activity():
 
         cursor = connection.execute(
             """
-            INSERT INTO activities (user_id, activity_type, description, points)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO activities
+                (user_id, activity_type, description, quantity, points, co2_kg)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (g.user_id, activity_type, description[:200], points)
+            (g.user_id, activity_type, description[:200], quantity, points, co2)
         )
         connection.commit()
 
@@ -388,9 +455,12 @@ def add_activity():
                 "id": cursor.lastrowid,
                 "activity_type": activity_type,
                 "description": description[:200],
+                "quantity": quantity,
+                "unit": unit,
                 "points": points,
-                "co2_saved_kg": calculate_co2_savings(activity_type),
+                "co2_saved_kg": co2,
             },
+            "challenges_completed": award_challenges(connection, g.user_id),
         }), 201
 
     finally:
@@ -405,7 +475,8 @@ def get_activities():
     try:
         rows = connection.execute(
             """
-            SELECT id, activity_type, description, points,
+            SELECT id, activity_type, description, quantity, points,
+                   co2_kg AS co2_saved_kg,
                    strftime('%Y-%m-%dT%H:%M:%SZ', created_at) AS created_at
             FROM activities
             WHERE user_id = ?
@@ -415,16 +486,130 @@ def get_activities():
         ).fetchall()
 
         activities = [dict(row) for row in rows]
-
         for activity in activities:
-            activity["co2_saved_kg"] = calculate_co2_savings(
-                activity["activity_type"]
-            )
+            info = ACTIVITY_TYPES.get(activity["activity_type"])
+            activity["unit"] = info[0] if info else ""
 
         return jsonify({
             "total_activities": len(activities),
             "activities": activities,
         })
+
+    finally:
+        connection.close()
+
+
+@app.route("/api/activities/<int:activity_id>", methods=["PUT"])
+@login_required
+def edit_activity(activity_id):
+    data = request.get_json(silent=True) or {}
+    connection = get_connection()
+
+    try:
+        row = connection.execute(
+            """
+            SELECT id, activity_type, description, quantity
+            FROM activities WHERE id = ? AND user_id = ?
+            """,
+            (activity_id, g.user_id)
+        ).fetchone()
+
+        if row is None:
+            return jsonify({"error": "Activity not found."}), 404
+
+        activity_type = row["activity_type"]
+        if activity_type not in ACTIVITY_TYPES:
+            return jsonify({
+                "error": "This activity type is no longer used. Delete it instead."
+            }), 400
+
+        quantity, error = parse_quantity(
+            data.get("quantity", row["quantity"]), activity_type
+        )
+        if error:
+            return jsonify({"error": error}), 400
+
+        unit = ACTIVITY_TYPES[activity_type][0]
+        description = row["description"]
+        new_description = data.get("description")
+
+        if isinstance(new_description, str) and new_description.strip():
+            description = new_description.strip()[:200]
+        elif description == f"{row['quantity']:g} {unit}":
+            description = f"{quantity:g} {unit}"  # keep auto text in sync
+
+        points, co2 = score_activity(activity_type, quantity)
+
+        connection.execute(
+            """
+            UPDATE activities
+            SET description = ?, quantity = ?, points = ?, co2_kg = ?
+            WHERE id = ? AND user_id = ?
+            """,
+            (description, quantity, points, co2, activity_id, g.user_id)
+        )
+        connection.commit()
+
+        return jsonify({
+            "message": "Activity updated.",
+            "activity": {"id": activity_id, "description": description,
+                         "quantity": quantity, "points": points},
+        })
+
+    finally:
+        connection.close()
+
+
+@app.route("/api/activities/<int:activity_id>", methods=["DELETE"])
+@login_required
+def delete_activity(activity_id):
+    connection = get_connection()
+
+    try:
+        cursor = connection.execute(
+            "DELETE FROM activities WHERE id = ? AND user_id = ?",
+            (activity_id, g.user_id)
+        )
+        connection.commit()
+
+        if cursor.rowcount == 0:
+            return jsonify({"error": "Activity not found."}), 404
+
+        return jsonify({"message": "Activity deleted."})
+
+    finally:
+        connection.close()
+
+
+# ================= WEEK CHART =================
+
+@app.route("/api/stats/week", methods=["GET"])
+@login_required
+def week_stats():
+    offset = timedelta(minutes=parse_tz(request.args.get("tz")))
+    today = (utc_now() + offset).date()
+    first = today - timedelta(days=6)
+    since = (datetime.combine(first, datetime.min.time()) - offset).strftime(DB_TIME)
+
+    connection = get_connection()
+
+    try:
+        rows = connection.execute(
+            "SELECT created_at, points FROM activities "
+            "WHERE user_id = ? AND created_at >= ?",
+            (g.user_id, since)
+        ).fetchall()
+
+        totals = {first + timedelta(days=i): 0 for i in range(7)}
+        for row in rows:
+            day = (datetime.strptime(row["created_at"], DB_TIME) + offset).date()
+            if day in totals:
+                totals[day] += row["points"]
+
+        return jsonify({"days": [
+            {"date": day.isoformat(), "points": points}
+            for day, points in totals.items()
+        ]})
 
     finally:
         connection.close()
@@ -452,10 +637,10 @@ def dashboard():
 
         by_type = {row["activity_type"]: row["count"] for row in rows}
 
-        total_co2 = sum(
-            calculate_co2_savings(activity_type) * count
-            for activity_type, count in by_type.items()
-        )
+        total_co2 = connection.execute(
+            "SELECT COALESCE(SUM(co2_kg), 0) FROM activities WHERE user_id = ?",
+            (g.user_id,)
+        ).fetchone()[0]
 
         return jsonify({
             "total_activities": totals["total_activities"],
@@ -497,6 +682,7 @@ def get_recommendations():
 
 
 # ================= CHALLENGES =================
+# Challenges complete automatically when enough activities are logged.
 
 @app.route("/api/challenges", methods=["GET"])
 @login_required
@@ -504,69 +690,36 @@ def get_challenges():
     connection = get_connection()
 
     try:
+        award_challenges(connection, g.user_id)
+
         rows = connection.execute(
             """
             SELECT c.id, c.title, c.description, c.reward_points,
+                   c.activity_type, c.target_count,
+                   (SELECT COUNT(*) FROM activities a
+                    WHERE a.user_id = ?
+                      AND (c.activity_type IS NULL
+                           OR a.activity_type = c.activity_type)) AS progress,
                    (uc.user_id IS NOT NULL) AS completed
             FROM challenges c
             LEFT JOIN user_challenges uc
                    ON uc.challenge_id = c.id AND uc.user_id = ?
             ORDER BY c.id
             """,
-            (g.user_id,)
+            (g.user_id, g.user_id)
         ).fetchall()
 
         challenges = []
         for row in rows:
             item = dict(row)
             item["completed"] = bool(item["completed"])
+            item["progress"] = min(item["progress"], item["target_count"])
             challenges.append(item)
 
         return jsonify({
             "total_challenges": len(challenges),
             "challenges": challenges,
         })
-
-    finally:
-        connection.close()
-
-
-@app.route("/api/challenges/<int:challenge_id>/complete", methods=["POST"])
-@login_required
-def complete_challenge(challenge_id):
-    connection = get_connection()
-
-    try:
-        challenge = connection.execute(
-            "SELECT id, title, reward_points FROM challenges WHERE id = ?",
-            (challenge_id,)
-        ).fetchone()
-
-        if challenge is None:
-            return jsonify({"error": "Challenge not found."}), 404
-
-        try:
-            connection.execute(
-                """
-                INSERT INTO user_challenges (user_id, challenge_id)
-                VALUES (?, ?)
-                """,
-                (g.user_id, challenge_id)
-            )
-            connection.commit()
-
-        except sqlite3.IntegrityError:
-            # UNIQUE (user_id, challenge_id): this user already finished it
-            return jsonify({
-                "message": "Challenge already completed.",
-                "points_awarded": 0,
-            }), 200
-
-        return jsonify({
-            "message": "Challenge completed successfully!",
-            "challenge": challenge["title"],
-            "points_awarded": challenge["reward_points"],
-        }), 200
 
     finally:
         connection.close()
@@ -909,4 +1062,9 @@ def get_streak():
 # ================= START SERVER =================
 
 if __name__ == "__main__":
-    app.run(debug=os.environ.get("FLASK_DEBUG") == "1", port=5000)
+    # ECOTRACK_LAN=1 lets other devices on the same Wi-Fi open the site.
+    app.run(
+        host="0.0.0.0" if os.environ.get("ECOTRACK_LAN") == "1" else "127.0.0.1",
+        port=int(os.environ.get("PORT", 5000)),
+        debug=os.environ.get("FLASK_DEBUG") == "1",
+    )
